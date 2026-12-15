@@ -18,6 +18,9 @@ jobs:
       TREE: https://github.com/RustleMaples/twrp_device_xiaomi_gauguin
       TREE_REV: f39b1f35008741ba445253535c5b47a4dbc85a8b
     steps:
+      - name: Check out this repo
+        uses: actions/checkout@v4
+
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
         with:
@@ -51,6 +54,13 @@ jobs:
           # zone10 is the "soc" zone (value 92) on this kernel; zone44 is cpuss-0-usr (real CPU temp)
           sed -i 's#thermal_zone10/temp#thermal_zone44/temp#' device/xiaomi/gauguin/BoardConfig.mk
           grep -q thermal_zone44 device/xiaomi/gauguin/BoardConfig.mk
+          # maintainer avatar: the About page reads this 192x192 image, if the repo has one
+          if [ -f "$GITHUB_WORKSPACE/maintainer.png" ]; then
+            install -D -m 644 "$GITHUB_WORKSPACE/maintainer.png" \
+              bootable/recovery/gui/theme/portrait_hdpi/images/Default/About/maintainer.png
+          else
+            echo "::warning::maintainer.png not found in the repo root, keeping the default avatar"
+          fi
           # header v2 recovery needs its dtbo packed into the image
           echo 'BOARD_INCLUDE_RECOVERY_DTBO := true' >> device/xiaomi/gauguin/BoardConfig.mk
           # 12.1 reads /sys/class/power_supply/battery/capacity directly with this flag;
@@ -105,10 +115,33 @@ jobs:
           exec > >(tee ~/build.log) 2>&1
           cd ~/fox_12.1
           export ALLOW_MISSING_DEPENDENCIES=true LC_ALL=C
-          export FOX_BUILD_DEVICE=gauguin FOX_BUILD_TYPE=Unofficial OF_MAINTAINER=nvmop
+          export FOX_BUILD_DEVICE=gauguin FOX_BUILD_TYPE=Unofficial OF_MAINTAINER=Serek1733
+          # clock only on the left (avoids it touching the battery text); keep icons off the rounded corners
+          export OF_CLOCK_POS=2 OF_STATUS_INDENT_LEFT=48 OF_STATUS_INDENT_RIGHT=48
           source build/envsetup.sh
           lunch twrp_gauguin-eng || exit 1
           mka adbd recoveryimage -j3
+
+      - name: Pack source code
+        if: always()
+        run: |
+          cd ~/fox_12.1
+          dirs=""
+          for d in device/xiaomi/gauguin device/qcom/twrp-common bootable/recovery vendor/recovery; do
+            [ -d "$d" ] && dirs="$dirs $d"
+          done
+          [ -n "$dirs" ] && tar --exclude=.git -czf ~/OrangeFox-gauguin-source.tar.gz $dirs
+          cp "$GITHUB_WORKSPACE/.github/workflows/build-orangefox.yml" ~/ 2>/dev/null || true
+
+      - name: Upload source code
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-gauguin-source
+          path: |
+            ~/OrangeFox-gauguin-source.tar.gz
+            ~/build-orangefox.yml
+          if-no-files-found: ignore
 
       - name: Upload build log
         if: always()
