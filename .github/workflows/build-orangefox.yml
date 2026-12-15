@@ -1,0 +1,129 @@
+name: Build OrangeFox (gauguin)
+
+on:
+  workflow_dispatch:
+    inputs:
+      recovery_url:
+        description: LineageOS 24.0 gauguin recovery.img link
+        required: true
+      rom_url:
+        description: LineageOS 24.0 gauguin zip link (same date)
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      # Third-party tree with its own kernel and decryption blobs, pinned to the commit reviewed
+      TREE: https://github.com/RustleMaples/twrp_device_xiaomi_gauguin
+      TREE_REV: f39b1f35008741ba445253535c5b47a4dbc85a8b
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          swap-storage: false
+
+      - name: Swap and build tools
+        run: |
+          sudo swapoff -a
+          sudo fallocate -l 16G /swapfile-build
+          sudo chmod 600 /swapfile-build
+          sudo mkswap /swapfile-build
+          sudo swapon /swapfile-build
+          git clone --depth=1 https://gitlab.com/OrangeFox/misc/scripts ~/scripts
+          cd ~/scripts && sudo bash setup/android_build_env.sh
+          git config --global user.name builder
+          git config --global user.email builder@example.com
+
+      - name: Sync OrangeFox 12.1
+        run: |
+          git clone https://gitlab.com/OrangeFox/sync.git ~/sync
+          cd ~/sync && ./orangefox_sync.sh --branch 12.1 --path "$HOME/fox_12.1"
+
+      - name: Add device tree
+        run: |
+          cd ~/fox_12.1
+          git clone "$TREE" device/xiaomi/gauguin
+          git -C device/xiaomi/gauguin checkout "$TREE_REV"
+          # tree uses Android 16 lunch names (-bp2a-) that 12.1 rejects
+          sed -i 's/-bp2a-/-/g' device/xiaomi/gauguin/AndroidProducts.mk
+          # zone10 is the "soc" zone (value 92) on this kernel; zone44 is cpuss-0-usr (real CPU temp)
+          sed -i 's#thermal_zone10/temp#thermal_zone44/temp#' device/xiaomi/gauguin/BoardConfig.mk
+          grep -q thermal_zone44 device/xiaomi/gauguin/BoardConfig.mk
+          # header v2 recovery needs its dtbo packed into the image
+          echo 'BOARD_INCLUDE_RECOVERY_DTBO := true' >> device/xiaomi/gauguin/BoardConfig.mk
+          # 12.1 reads /sys/class/power_supply/battery/capacity directly with this flag;
+          # without it it asks a HIDL health service the ROM no longer provides
+          echo 'TW_USE_LEGACY_BATTERY_SERVICES := true' >> device/xiaomi/gauguin/BoardConfig.mk
+          [ -d device/qcom/twrp-common ] || git clone --depth=1 -b android-12.1 \
+            https://github.com/TeamWin/android_device_qcom_twrp-common device/qcom/twrp-common
+
+      - name: Take kernel and vendor blobs from LineageOS
+        env:
+          RECOVERY_URL: ${{ inputs.recovery_url }}
+          ROM_URL: ${{ inputs.rom_url }}
+        run: |
+          set -euo pipefail
+          TREE_DIR=$HOME/fox_12.1/device/xiaomi/gauguin
+          mkdir ~/los && cd ~/los
+          curl -fL --retry 3 -o recovery.img "$RECOVERY_URL"
+          curl -fL --retry 3 -o rom.zip "$ROM_URL"
+
+          python3 ~/fox_12.1/system/tools/mkbootimg/unpack_bootimg.py --boot_img recovery.img --out img
+          cp img/kernel "$TREE_DIR/prebuilt/Image"
+          cp img/dtb "$TREE_DIR/prebuilt/dtb.img"
+          cp img/recovery_dtbo "$TREE_DIR/prebuilt/recovery_dtbo"
+
+          sudo apt-get install -y brotli
+          unzip -q rom.zip vendor.new.dat.br vendor.transfer.list
+          brotli -d vendor.new.dat.br
+          git clone --depth=1 https://github.com/xpirt/sdat2img
+          python3 sdat2img/sdat2img.py vendor.transfer.list vendor.new.dat vendor.img
+
+          # only swap files the tree already ships; anything not in vendor keeps the tree's copy
+          cd "$TREE_DIR/recovery/root/vendor"
+          swapped=0
+          for f in $(find bin lib64 -type f); do
+            # battery/health service is matched to the tree's own libraries, keep it as shipped
+            case "$f" in *health*) echo "kept from tree: $f"; continue;; esac
+            rm -f /tmp/blob
+            debugfs -R "dump /$f /tmp/blob" ~/los/vendor.img
+            if [ -s /tmp/blob ]; then
+              cat /tmp/blob > "$f"; swapped=$((swapped+1)); echo "from LineageOS: $f"
+            else
+              echo "kept from tree: $f"
+            fi
+          done
+          [ "$swapped" -gt 0 ]
+
+      - name: Build
+        run: |
+          # AOSP's envsetup/lunch return non-zero in normal use, so bash -e must be off
+          set +e
+          set -o pipefail
+          exec > >(tee ~/build.log) 2>&1
+          cd ~/fox_12.1
+          export ALLOW_MISSING_DEPENDENCIES=true LC_ALL=C
+          export FOX_BUILD_DEVICE=gauguin FOX_BUILD_TYPE=Unofficial OF_MAINTAINER=nvmop
+          source build/envsetup.sh
+          lunch twrp_gauguin-eng || exit 1
+          mka adbd recoveryimage -j3
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ~/build.log
+          if-no-files-found: ignore
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-gauguin
+          if-no-files-found: error
+          path: |
+            ~/fox_12.1/out/target/product/gauguin/OrangeFox*.img
+            ~/fox_12.1/out/target/product/gauguin/OrangeFox*.zip
+            ~/fox_12.1/out/target/product/gauguin/recovery.img
