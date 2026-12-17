@@ -61,6 +61,11 @@ jobs:
           else
             echo "::warning::maintainer.png not found in the repo root, keeping the default avatar"
           fi
+          # USB OTG: add the plain /usb_otg entry the older working gauguin recovery used
+          # (first USB disk shows up as sdg because the UFS takes sda-sdf)
+          printf '%s\n' '/usb_otg vfat /dev/block/sdg1 /dev/block/sdg flags=fsflags=utf8;display="USB-OTG";storage;wipeingui;removable' \
+            >> device/xiaomi/gauguin/recovery/root/system/etc/twrp.flags
+          echo 'persist.sys.isUsbOtgEnabled=true' >> device/xiaomi/gauguin/system.prop
           # header v2 recovery needs its dtbo packed into the image
           echo 'BOARD_INCLUDE_RECOVERY_DTBO := true' >> device/xiaomi/gauguin/BoardConfig.mk
           # 12.1 reads /sys/class/power_supply/battery/capacity directly with this flag;
